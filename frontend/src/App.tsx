@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { io } from 'socket.io-client';
+import { io, type Socket } from 'socket.io-client';
 import ModelSettings from './components/ModelSettings';
 import DoctorDirectory from './components/DoctorDirectory';
 import TraceViewer from './components/TraceViewer';
@@ -15,6 +15,7 @@ type AuthMode = 'login' | 'signup' | 'admin';
 type ChatAck = { ok: boolean; data?: { conversationId: string; assistantMessage: { content: string; created_at: string; kind?: 'notice' | 'urgent'; sources?: Array<{ title: string; url: string }>; appointments?: AppointmentAvailability; bookingConfirmed?: boolean } }; error?: string };
 
 const apiBaseUrl = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '/api').replace(/\/$/, '');
+const socketServerUrl = new URL(apiBaseUrl, window.location.origin).origin;
 const sessionTokenKey = 'care-desk-session-token';
 
 function logAuthEvent(event: string, details: Record<string, string | number | boolean | undefined> = {}) {
@@ -107,6 +108,7 @@ function App() {
   const [appointmentOpen, setAppointmentOpen] = useState(false);
   const [tracesOpen, setTracesOpen] = useState(false);
   const [appointmentDoctorIds, setAppointmentDoctorIds] = useState<string[]>([]);
+  const chatSocketRef = useRef<Socket | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -131,6 +133,30 @@ function App() {
         logAuthEvent('session_restore_failed');
       });
   }, []);
+
+  useEffect(() => {
+    if (!sessionToken) {
+      chatSocketRef.current?.disconnect();
+      chatSocketRef.current = null;
+      return;
+    }
+
+    const socket = io(socketServerUrl, {
+      path: '/socket.io',
+      auth: { token: sessionToken },
+      transports: ['websocket'],
+      timeout: 12000,
+      reconnection: true,
+    });
+    chatSocketRef.current = socket;
+    socket.on('connect', () => logAuthEvent('chat_socket_connected'));
+    socket.on('connect_error', () => logAuthEvent('chat_socket_connect_failed'));
+
+    return () => {
+      if (chatSocketRef.current === socket) chatSocketRef.current = null;
+      socket.disconnect();
+    };
+  }, [sessionToken]);
 
   useEffect(() => {
     if (new URLSearchParams(window.location.search).has('googleCalendar')) setArea('doctors');
@@ -215,18 +241,23 @@ function App() {
     setMessages((old) => [...old, { role: 'user', text: clean, time: now }]);
     setDraft(''); setBusy(true);
     logAuthEvent('chat_socket_send_started');
-    const socket = io(window.location.origin, { path: '/socket.io', auth: { token: sessionToken }, transports: ['websocket'], timeout: 12000 });
+    const socket = chatSocketRef.current;
     let completed = false;
     const fail = (message: string) => {
       if (completed) return;
       completed = true;
-      socket.disconnect();
       logAuthEvent('chat_socket_send_failed');
       setMessages((old) => [...old, { role: 'assistant', text: message, time: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }), kind: 'notice' }]);
       setBusy(false);
     };
-    socket.once('connect_error', () => fail('Could not connect to the chat server. Check that the backend is running and try again.'));
-    socket.once('connect', () => {
+
+    if (!socket) {
+      fail('Could not connect to the chat server. Check that the backend is running and try again.');
+      return;
+    }
+
+    const emitMessage = () => {
+      if (completed) return;
       socket.timeout(30000).emit('chat:send', {
         conversationId,
         content: clean,
@@ -245,7 +276,6 @@ function App() {
           return;
         }
         completed = true;
-        socket.disconnect();
         setConversationId(response.data.conversationId);
         setMessages((old) => [...old, {
           role: 'assistant',
@@ -272,7 +302,24 @@ function App() {
         logAuthEvent('chat_socket_send_succeeded');
         setBusy(false);
       });
-    });
+    };
+
+    if (socket.connected) {
+      emitMessage();
+      return;
+    }
+
+    const onConnectionError = () => {
+      socket.off('connect', onConnect);
+      fail('Could not connect to the chat server. Check that the backend is running and try again.');
+    };
+    const onConnect = () => {
+      socket.off('connect_error', onConnectionError);
+      emitMessage();
+    };
+    socket.once('connect', onConnect);
+    socket.once('connect_error', onConnectionError);
+    if (!socket.active) socket.connect();
   }
 
   function startNewChat() { setMessages(starter); setConversationId(null); setAppointmentOpen(false); setTracesOpen(false); setAppointmentDoctorIds([]); setPendingAppointment(null); setBookingError(''); setArea('chat'); }

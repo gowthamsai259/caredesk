@@ -24,6 +24,18 @@ Docker Compose runs exactly two application services, `backend` and `frontend`. 
 
 The backend can also run without Supabase configured, but signup, login, profiles, and chat persistence need the database connection and schema.
 
+## Deploy to Vercel
+
+Deploy this repository as two Vercel projects connected to the same Git repository. Set the backend project's Root Directory to `backend` and the frontend project's Root Directory to `frontend`. The backend is a NestJS Function; the frontend is a Vite static deployment.
+
+1. Deploy the backend project first. Use the NestJS framework preset, `npm run build`, and no output directory. Add the production backend environment variables from `.env.example` in Vercel. Keep the Supabase service role key, model encryption key, provider credentials, Google refresh token, and LangSmith key in backend-only environment variables.
+2. Copy the backend deployment URL. Set `GOOGLE_OAUTH_REDIRECT_URI` to `https://<backend-domain>/api/admin/tools/google-calendar/callback` and add the exact URL to the Google OAuth client's authorized redirect URIs.
+3. Deploy the frontend project with the Vite preset, `npm run build`, and output directory `dist`. Set `VITE_API_BASE_URL` to `https://<backend-domain>/api`.
+4. Set the backend's `FRONTEND_ORIGIN` to the frontend production URL, then redeploy the backend. The chat Socket.IO client uses the origin from `VITE_API_BASE_URL`; no same-domain rewrite is needed.
+5. Verify login, API requests, chat messages, doctor availability, and a test calendar booking. The chat uses WebSocket transport, so verify Socket.IO in a Vercel preview before sharing the production URL.
+
+Do not deploy the repository root as one Vercel project: the frontend and backend have separate package manifests and build processes. The `frontend` and `backend` Vercel projects must each use their own Root Directory. Keep `.env` out of Git and never put backend secrets in a `VITE_` variable.
+
 ## Pinecone reference ingestion
 
 Create a Pinecone document index with integrated embedding enabled for the `chunk_text` field. Set `PINECONE_API_KEY`, `PINECONE_INDEX`, and `PINECONE_NAMESPACE=medlineplus-en` in the root `.env`. Care Desk uses this namespace both for general health-reference answers and for symptom-based department routing. Keep the downloaded MedlinePlus XML outside Git. To ingest through the Docker backend (which uses the configured CA bundle), run this from the project root and replace the XML path with your file:
