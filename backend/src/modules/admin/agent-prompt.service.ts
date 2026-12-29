@@ -2,7 +2,7 @@ import { ConflictException, Injectable, InternalServerErrorException, NotFoundEx
 import { ConfigService } from '@nestjs/config';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
-export const AGENT_PROMPT_KEYS = ['supervisor', 'appointment_scheduler'] as const;
+export const AGENT_PROMPT_KEYS = ['supervisor'] as const;
 export type AgentPromptKey = (typeof AGENT_PROMPT_KEYS)[number];
 export type AgentPromptSettings = { decisionContract?: string };
 

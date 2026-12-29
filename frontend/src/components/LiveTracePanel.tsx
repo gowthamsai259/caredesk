@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Activity, AlertCircle, LoaderCircle, X } from 'lucide-react';
+import { Activity, AlertCircle, Download, LoaderCircle, X } from 'lucide-react';
 import TraceTurnList, { type TraceEvent, type TraceMessage } from './TraceTurnList';
 import './TraceViewer.css';
 
@@ -15,6 +15,26 @@ export default function LiveTracePanel({ open, sessionId, apiBaseUrl, sessionTok
   const [detail, setDetail] = useState<LiveTraceDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  function downloadTrace() {
+    if (!detail || !sessionId) return;
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      source: 'Care Desk live chat traces',
+      session: { id: sessionId, sessionId },
+      langSmithConfigured: detail.langSmithConfigured,
+      messages: detail.messages,
+      traces: detail.traces,
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `care-desk-trace-${sessionId}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
 
   useEffect(() => {
     if (!open || !sessionId) { setDetail(null); setError(''); return; }
@@ -43,7 +63,7 @@ export default function LiveTracePanel({ open, sessionId, apiBaseUrl, sessionTok
   if (!open) return null;
   return <div className="trace-live-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <aside className="trace-live-drawer" role="dialog" aria-modal="true" aria-label="Live conversation traces">
-      <header className="trace-live-header"><div><span className="eyebrow">LANGSMITH · LIVE</span><h2><Activity size={16} /> Traces</h2>{sessionId ? <code>{sessionId}</code> : <small>Start a conversation to see its traces.</small>}</div><button className="trace-live-close" aria-label="Close traces" onClick={onClose}><X size={17} /></button></header>
+      <header className="trace-live-header"><div><span className="eyebrow">LANGSMITH · LIVE</span><h2><Activity size={16} /> Traces</h2>{sessionId ? <code>{sessionId}</code> : <small>Start a conversation to see its traces.</small>}</div><div className="trace-live-actions">{detail && sessionId && <button className="trace-live-download" onClick={downloadTrace}><Download size={14} /> Download JSON</button>}<button className="trace-live-close" aria-label="Close traces" onClick={onClose}><X size={17} /></button></div></header>
       {!sessionId ? <div className="trace-live-empty">Send a chat message to start a traced session.</div> : !detail && loading ? <div className="trace-state"><LoaderCircle className="spin" size={17} /> Loading LangSmith runs…</div> : <>
         {error && <div className="trace-error trace-live-error"><AlertCircle size={14} />{error}</div>}
         {detail && !detail.langSmithConfigured && <div className="trace-no-events"><AlertCircle size={14} /><span>LangSmith tracing is not configured on the backend.</span></div>}
