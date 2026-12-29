@@ -1,16 +1,5 @@
-import { Transform, Type } from 'class-transformer';
-import { IsBoolean, IsISO8601, IsOptional, IsString, IsUUID, MaxLength, MinLength, ValidateNested } from 'class-validator';
-
-class ChatAppointmentSelectionDto {
-  @IsUUID()
-  doctorId!: string;
-
-  @IsISO8601()
-  startDateTime!: string;
-
-  @IsISO8601()
-  endDateTime!: string;
-}
+import { Transform } from 'class-transformer';
+import { IsOptional, IsString, IsUUID, MaxLength, MinLength } from 'class-validator';
 
 export class ChatMessageDto {
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
@@ -23,12 +12,4 @@ export class ChatMessageDto {
   @IsUUID()
   conversationId?: string;
 
-  @IsOptional()
-  @IsBoolean()
-  confirmBooking?: boolean;
-
-  @IsOptional()
-  @ValidateNested()
-  @Type(() => ChatAppointmentSelectionDto)
-  appointmentSelection?: ChatAppointmentSelectionDto;
 }

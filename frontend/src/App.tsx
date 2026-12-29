@@ -5,13 +5,14 @@ import DoctorDirectory from './components/DoctorDirectory';
 import TraceViewer from './components/TraceViewer';
 import LiveTracePanel from './components/LiveTracePanel';
 import AgentPrompts from './components/AgentPrompts';
-import type { AppointmentAvailability, AppointmentChoice } from './components/AppointmentPanels';
+import type { AppointmentAvailability } from './components/AppointmentPanels';
 import { Activity, ArrowDown, ArrowUpRight, Bell, CalendarDays, Check, ChevronDown, FileHeart, Heart, HeartPulse, Info, LockKeyhole, LogOut, MessageCircle, MoreHorizontal, Plus, Search, Send, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Stethoscope, UserRound, UsersRound, X } from 'lucide-react';
 
 type Role = 'patient' | 'admin';
 type Message = { role: 'assistant' | 'user'; text: string; time: string; kind?: 'notice' | 'urgent'; sources?: Array<{ title: string; url: string }>; appointments?: AppointmentAvailability };
 type Area = 'chat' | 'overview' | 'models' | 'prompts' | 'doctors' | 'traces';
 type AuthMode = 'login' | 'signup' | 'admin';
+type StartupPhase = 'idle' | 'api' | 'socket';
 type ChatAck = { ok: boolean; data?: { conversationId: string; assistantMessage: { content: string; created_at: string; kind?: 'notice' | 'urgent'; sources?: Array<{ title: string; url: string }>; appointments?: AppointmentAvailability; bookingConfirmed?: boolean } }; error?: string };
 
 const apiBaseUrl = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '/api').replace(/\/$/, '');
@@ -29,57 +30,6 @@ function logAuthEvent(event: string, details: Record<string, string | number | b
   }
 }
 
-function compactAppointmentText(value: string) {
-  return value.toLocaleLowerCase().replace(/[^a-z0-9]/g, '').replace(/([a-z0-9])\1+/g, '$1');
-}
-
-function appointmentTimes(value: string) {
-  const match = value.match(/\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\s*(?:to|–|—|-)\s*(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?/i);
-  if (!match) return [];
-  const firstMeridiem = match[3] ?? match[6];
-  const secondMeridiem = match[6] ?? match[3];
-  if (!firstMeridiem || !secondMeridiem) return [];
-  const toMinutes = (hourValue: string, minuteValue: string | undefined, meridiem: string) =>
-    (Number(hourValue) % 12 + (meridiem.toLowerCase().startsWith('p') ? 12 : 0)) * 60 + Number(minuteValue ?? 0);
-  return [toMinutes(match[1], match[2], firstMeridiem), toMinutes(match[4], match[5], secondMeridiem)];
-}
-
-function appointmentNamedInChat(messages: Message[], text: string): AppointmentChoice | null {
-  const latestAssistant = [...messages].reverse().find((message) => message.role === 'assistant');
-  if (!latestAssistant?.appointments) return null;
-  const requestedName = compactAppointmentText(text);
-  const requestedTimes = appointmentTimes(text);
-  if (requestedTimes.length !== 2) return null;
-  const matches = latestAssistant.appointments.doctors.flatMap((doctor) => {
-    const name = compactAppointmentText(doctor.name.replace(/^(?:dr|doctor)\.?\s*/i, ''));
-    if (!name || !requestedName.includes(name)) return [];
-    return doctor.slots.flatMap((slot) => {
-      const slotTimes = appointmentTimes(slot.label);
-      return slotTimes.length === 2 && slotTimes[0] === requestedTimes[0] && slotTimes[1] === requestedTimes[1]
-        ? [{ doctor, slot }]
-        : [];
-    });
-  });
-  return matches.length === 1 ? matches[0] : null;
-}
-
-function latestExplicitAppointmentOffer(messages: Message[]): AppointmentChoice | null {
-  const latestAssistant = [...messages].reverse().find((message) => message.role === 'assistant');
-  if (!latestAssistant?.appointments) return null;
-  const answer = compactAppointmentText(latestAssistant.text);
-  const matches = latestAssistant.appointments.doctors.flatMap((doctor) => {
-    const name = compactAppointmentText(doctor.name);
-    if (!name || !answer.includes(name)) return [];
-    return doctor.slots.flatMap((slot) => {
-      const date = new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'Asia/Kolkata' }).format(new Date(slot.start));
-      const dayMatch = answer.includes(compactAppointmentText(date));
-      const timeMatch = answer.includes(compactAppointmentText(slot.label));
-      return dayMatch && timeMatch ? [{ doctor, slot }] : [];
-    });
-  });
-  return matches.length === 1 ? matches[0] : null;
-}
-
 const starter: Message[] = [
   { role: 'assistant', text: "Hi, welcome to Care Desk. Tell me what’s been bothering you, and I’ll ask a few questions to understand which care team may be right for you. If you’d like, I can then help you find a doctor and book an available appointment.", time: '9:41 AM' },
 ];
@@ -93,6 +43,7 @@ function App() {
   const [password, setPassword] = useState('');
   const [signedIn, setSignedIn] = useState(false);
   const [sessionToken, setSessionToken] = useState('');
+  const [startupPhase, setStartupPhase] = useState<StartupPhase>('idle');
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authNotice, setAuthNotice] = useState('');
@@ -106,10 +57,12 @@ function App() {
   const chatSocketRef = useRef<Socket | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const startupOverlayRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const savedToken = window.localStorage.getItem(sessionTokenKey);
     if (!savedToken) return;
+    setStartupPhase('api');
     fetch(`${apiBaseUrl}/auth/session`, { headers: { Authorization: `Bearer ${savedToken}` } })
       .then(async (response) => {
         if (!response.ok) throw new Error('session expired');
@@ -121,10 +74,12 @@ function App() {
         setFullName(user.full_name);
         setRole(user.role);
         setSignedIn(true);
+        setStartupPhase('socket');
         logAuthEvent('session_restored');
       })
       .catch(() => {
         window.localStorage.removeItem(sessionTokenKey);
+        setStartupPhase('idle');
         logAuthEvent('session_restore_failed');
       });
   }, []);
@@ -136,6 +91,7 @@ function App() {
       return;
     }
 
+    setStartupPhase('socket');
     const socket = io(socketServerUrl, {
       path: '/socket.io',
       auth: { token: sessionToken },
@@ -144,8 +100,14 @@ function App() {
       reconnection: true,
     });
     chatSocketRef.current = socket;
-    socket.on('connect', () => logAuthEvent('chat_socket_connected'));
-    socket.on('connect_error', () => logAuthEvent('chat_socket_connect_failed'));
+    socket.on('connect', () => {
+      logAuthEvent('chat_socket_connected');
+      setStartupPhase('idle');
+    });
+    socket.on('connect_error', () => {
+      logAuthEvent('chat_socket_connect_failed');
+      setStartupPhase('idle');
+    });
 
     return () => {
       if (chatSocketRef.current === socket) chatSocketRef.current = null;
@@ -159,10 +121,22 @@ function App() {
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, busy]);
 
+  useEffect(() => {
+    if (startupPhase === 'idle') return;
+    startupOverlayRef.current?.focus();
+    const blockBackgroundKeyboard = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    document.addEventListener('keydown', blockBackgroundKeyboard, true);
+    return () => document.removeEventListener('keydown', blockBackgroundKeyboard, true);
+  }, [startupPhase]);
+
   async function submitAuth(event: FormEvent) {
     event.preventDefault(); setAuthError(''); setAuthNotice('');
     const normalizedEmail = email.trim().toLowerCase();
     setAuthBusy(true);
+    setStartupPhase('api');
     try {
       const signingUp = authMode === 'signup';
       const loginRole: Role = authMode === 'admin' ? 'admin' : 'patient';
@@ -185,6 +159,7 @@ function App() {
         setPassword('');
         setAuthMode('login');
         setAuthNotice('Account created. Sign in with your email and password.');
+        setStartupPhase('idle');
       } else {
         logAuthEvent('signin_succeeded', { role: result.user.role });
         window.localStorage.setItem(sessionTokenKey, result.accessToken);
@@ -194,10 +169,12 @@ function App() {
         setRole(result.user.role);
         setPassword('');
         setSignedIn(true);
+        setStartupPhase('socket');
         setArea(result.user.role === 'admin' ? 'models' : 'chat');
         setAuthMode(null);
       }
     } catch (error) {
+      setStartupPhase('idle');
       logAuthEvent('auth_request_failed', { mode: authMode ?? 'unknown' });
       setAuthError(error instanceof Error ? error.message : 'Could not sign in. Please try again.');
     } finally {
@@ -211,6 +188,7 @@ function App() {
     }
     window.localStorage.removeItem(sessionTokenKey);
     setSessionToken(''); setSignedIn(false); setRole('patient'); setMenuOpen(false); setHeaderMenuOpen(false);
+    setStartupPhase('idle');
     setArea('chat');
     logAuthEvent('signed_out');
   }
@@ -223,14 +201,6 @@ function App() {
     }
     const clean = text.trim(); if (!clean || busy) return;
     if (!sessionToken) { setSignedIn(false); setAuthMode('login'); setAuthError('Your session expired. Sign in again.'); return; }
-    const confirmsBookingInChat = /^(?:(?:please\s+)?confirm(?:\s+(?:the\s+)?(?:booking|appointment))?|confirm\s+it|book\s+this\s+appointment|i\s+confirm(?:\s+the\s+booking)?|yes[, ]+(?:please[, ]+)?(?:confirm|book(?:\s+it)?))\s*[.!]*$/i.test(clean);
-    const directBookingRequest = /\b(?:book|schedule|reserve)\b/i.test(clean);
-    const namedAppointment = appointmentNamedInChat(messages, clean);
-    const latestOffer = [...messages].reverse().find((message) => message.role === 'assistant' && message.appointments);
-    const patientWasAskedToChoose = Boolean(latestOffer && /(?:which doctor|exact time slot|let me know.*(?:doctor|time)|choose.*(?:doctor|slot)|prefer)/i.test(latestOffer.text));
-    const appointmentToConfirm = namedAppointment
-      ?? (confirmsBookingInChat ? latestExplicitAppointmentOffer(messages) : null);
-    const shouldBookFromChat = confirmsBookingInChat || Boolean(namedAppointment && (directBookingRequest || patientWasAskedToChoose));
     const now = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
     setMessages((old) => [...old, { role: 'user', text: clean, time: now }]);
     setDraft(''); setBusy(true);
@@ -255,14 +225,6 @@ function App() {
       socket.timeout(30000).emit('chat:send', {
         conversationId,
         content: clean,
-        ...(shouldBookFromChat ? {
-          confirmBooking: true,
-          ...(appointmentToConfirm ? { appointmentSelection: {
-            doctorId: appointmentToConfirm.doctor.id,
-            startDateTime: appointmentToConfirm.slot.start,
-            endDateTime: appointmentToConfirm.slot.end,
-          } } : {}),
-        } : {}),
       }, (timeoutError: Error | null, response: ChatAck) => {
         if (completed) return;
         if (timeoutError || !response?.ok || !response.data) {
@@ -341,6 +303,7 @@ function App() {
       onToggleMode={(mode) => { setAuthMode(mode); setAuthError(''); setAuthNotice(''); setPassword(''); }}
     />}
     <div className="mobile-nav"><button onClick={() => setArea('chat')} className={area === 'chat' ? 'selected' : ''}><MessageCircle size={18} />Chat</button><button onClick={() => setAuthMode('signup')}><CalendarDays size={18} />Appointments</button><button onClick={() => setMenuOpen(!menuOpen)}><UserRound size={18} />Profile</button></div>
+    {startupPhase !== 'idle' && <div className="startup-loading-screen" ref={startupOverlayRef} tabIndex={-1} role="status" aria-live="polite" aria-label={startupPhase === 'api' ? 'Getting things ready for you' : 'Preparing your chat window'}><div className="startup-loading-content"><span className="startup-loading-spinner" aria-hidden="true" /><p>{startupPhase === 'api' ? 'Getting things ready for you' : 'Preparing your chat window'}</p></div></div>}
   </div>;
 }
 
