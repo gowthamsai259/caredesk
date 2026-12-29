@@ -12,6 +12,7 @@ type Role = 'patient' | 'admin';
 type Message = { role: 'assistant' | 'user'; text: string; time: string; kind?: 'notice' | 'urgent'; sources?: Array<{ title: string; url: string }>; appointments?: AppointmentAvailability };
 type Area = 'chat' | 'overview' | 'models' | 'prompts' | 'doctors' | 'traces';
 type AuthMode = 'login' | 'signup' | 'admin';
+type StartupPhase = 'idle' | 'api' | 'socket';
 type ChatAck = { ok: boolean; data?: { conversationId: string; assistantMessage: { content: string; created_at: string; kind?: 'notice' | 'urgent'; sources?: Array<{ title: string; url: string }>; appointments?: AppointmentAvailability; bookingConfirmed?: boolean } }; error?: string };
 
 const apiBaseUrl = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '/api').replace(/\/$/, '');
@@ -43,6 +44,7 @@ function App() {
   const [signedIn, setSignedIn] = useState(false);
   const [sessionToken, setSessionToken] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [startupPhase, setStartupPhase] = useState<StartupPhase>('idle');
   const [authError, setAuthError] = useState('');
   const [authNotice, setAuthNotice] = useState('');
   const [messages, setMessages] = useState<Message[]>(starter);
@@ -55,10 +57,12 @@ function App() {
   const chatSocketRef = useRef<Socket | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const startupOverlayRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const savedToken = window.localStorage.getItem(sessionTokenKey);
     if (!savedToken) return;
+    setStartupPhase('api');
     fetch(`${apiBaseUrl}/auth/session`, { headers: { Authorization: `Bearer ${savedToken}` } })
       .then(async (response) => {
         if (!response.ok) throw new Error('session expired');
@@ -70,10 +74,12 @@ function App() {
         setFullName(user.full_name);
         setRole(user.role);
         setSignedIn(true);
+        setStartupPhase('socket');
         logAuthEvent('session_restored');
       })
       .catch(() => {
         window.localStorage.removeItem(sessionTokenKey);
+        setStartupPhase('idle');
         logAuthEvent('session_restore_failed');
       });
   }, []);
@@ -85,6 +91,7 @@ function App() {
       return;
     }
 
+    setStartupPhase('socket');
     const socket = io(socketServerUrl, {
       path: '/socket.io',
       auth: { token: sessionToken },
@@ -93,8 +100,14 @@ function App() {
       reconnection: true,
     });
     chatSocketRef.current = socket;
-    socket.on('connect', () => logAuthEvent('chat_socket_connected'));
-    socket.on('connect_error', () => logAuthEvent('chat_socket_connect_failed'));
+    socket.on('connect', () => {
+      logAuthEvent('chat_socket_connected');
+      setStartupPhase('idle');
+    });
+    socket.on('connect_error', () => {
+      logAuthEvent('chat_socket_connect_failed');
+      setStartupPhase('idle');
+    });
 
     return () => {
       if (chatSocketRef.current === socket) chatSocketRef.current = null;
@@ -108,10 +121,22 @@ function App() {
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, busy]);
 
+  useEffect(() => {
+    if (startupPhase === 'idle') return;
+    startupOverlayRef.current?.focus();
+    const blockBackgroundKeyboard = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    document.addEventListener('keydown', blockBackgroundKeyboard, true);
+    return () => document.removeEventListener('keydown', blockBackgroundKeyboard, true);
+  }, [startupPhase]);
+
   async function submitAuth(event: FormEvent) {
     event.preventDefault(); setAuthError(''); setAuthNotice('');
     const normalizedEmail = email.trim().toLowerCase();
     setAuthBusy(true);
+    setStartupPhase('api');
     try {
       const signingUp = authMode === 'signup';
       const loginRole: Role = authMode === 'admin' ? 'admin' : 'patient';
@@ -134,6 +159,7 @@ function App() {
         setPassword('');
         setAuthMode('login');
         setAuthNotice('Account created. Sign in with your email and password.');
+        setStartupPhase('idle');
       } else {
         logAuthEvent('signin_succeeded', { role: result.user.role });
         window.localStorage.setItem(sessionTokenKey, result.accessToken);
@@ -143,10 +169,12 @@ function App() {
         setRole(result.user.role);
         setPassword('');
         setSignedIn(true);
+        setStartupPhase('socket');
         setArea(result.user.role === 'admin' ? 'models' : 'chat');
         setAuthMode(null);
       }
     } catch (error) {
+      setStartupPhase('idle');
       logAuthEvent('auth_request_failed', { mode: authMode ?? 'unknown' });
       setAuthError(error instanceof Error ? error.message : 'Could not sign in. Please try again.');
     } finally {
@@ -160,6 +188,7 @@ function App() {
     }
     window.localStorage.removeItem(sessionTokenKey);
     setSessionToken(''); setSignedIn(false); setRole('patient'); setMenuOpen(false); setHeaderMenuOpen(false);
+    setStartupPhase('idle');
     setArea('chat');
     logAuthEvent('signed_out');
   }
@@ -274,6 +303,7 @@ function App() {
       onToggleMode={(mode) => { setAuthMode(mode); setAuthError(''); setAuthNotice(''); setPassword(''); }}
     />}
     <div className="mobile-nav"><button onClick={() => setArea('chat')} className={area === 'chat' ? 'selected' : ''}><MessageCircle size={18} />Chat</button><button onClick={() => setMenuOpen(!menuOpen)}><UserRound size={18} />Profile</button></div>
+    {startupPhase !== 'idle' && <div className="startup-loading-screen" ref={startupOverlayRef} tabIndex={-1} role="status" aria-live="polite" aria-label={startupPhase === 'api' ? 'Getting things ready for you' : 'Preparing your chat window'}><div className="startup-loading-content"><span className="startup-loading-spinner" aria-hidden="true" /><p>{startupPhase === 'api' ? 'Getting things ready for you' : 'Preparing your chat window'}</p></div></div>}
   </div>;
 }
 
