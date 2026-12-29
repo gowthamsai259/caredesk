@@ -5,14 +5,13 @@ import DoctorDirectory from './components/DoctorDirectory';
 import TraceViewer from './components/TraceViewer';
 import LiveTracePanel from './components/LiveTracePanel';
 import AgentPrompts from './components/AgentPrompts';
-import type { AppointmentAvailability } from './components/AppointmentPanels';
+import { AppointmentSidebar, type AppointmentAvailability, type AppointmentChoice } from './components/AppointmentPanels';
 import { Activity, ArrowDown, ArrowUpRight, Bell, CalendarDays, Check, ChevronDown, Clock3, FileHeart, Heart, HeartPulse, Info, LockKeyhole, LogOut, MessageCircle, MoreHorizontal, Plus, Search, Send, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Stethoscope, UserRound, UsersRound, X } from 'lucide-react';
 
 type Role = 'patient' | 'admin';
 type Message = { role: 'assistant' | 'user'; text: string; time: string; kind?: 'notice' | 'urgent'; sources?: Array<{ title: string; url: string }>; appointments?: AppointmentAvailability };
 type Area = 'chat' | 'overview' | 'models' | 'prompts' | 'doctors' | 'traces';
 type AuthMode = 'login' | 'signup' | 'admin';
-type StartupPhase = 'idle' | 'api' | 'socket';
 type ChatAck = { ok: boolean; data?: { conversationId: string; assistantMessage: { content: string; created_at: string; kind?: 'notice' | 'urgent'; sources?: Array<{ title: string; url: string }>; appointments?: AppointmentAvailability; bookingConfirmed?: boolean } }; error?: string };
 
 const apiBaseUrl = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '/api').replace(/\/$/, '');
@@ -30,6 +29,57 @@ function logAuthEvent(event: string, details: Record<string, string | number | b
   }
 }
 
+function compactAppointmentText(value: string) {
+  return value.toLocaleLowerCase().replace(/[^a-z0-9]/g, '').replace(/([a-z0-9])\1+/g, '$1');
+}
+
+function appointmentTimes(value: string) {
+  const match = value.match(/\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\s*(?:to|–|—|-)\s*(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?/i);
+  if (!match) return [];
+  const firstMeridiem = match[3] ?? match[6];
+  const secondMeridiem = match[6] ?? match[3];
+  if (!firstMeridiem || !secondMeridiem) return [];
+  const toMinutes = (hourValue: string, minuteValue: string | undefined, meridiem: string) =>
+    (Number(hourValue) % 12 + (meridiem.toLowerCase().startsWith('p') ? 12 : 0)) * 60 + Number(minuteValue ?? 0);
+  return [toMinutes(match[1], match[2], firstMeridiem), toMinutes(match[4], match[5], secondMeridiem)];
+}
+
+function appointmentNamedInChat(messages: Message[], text: string): AppointmentChoice | null {
+  const latestAssistant = [...messages].reverse().find((message) => message.role === 'assistant');
+  if (!latestAssistant?.appointments) return null;
+  const requestedName = compactAppointmentText(text);
+  const requestedTimes = appointmentTimes(text);
+  if (requestedTimes.length !== 2) return null;
+  const matches = latestAssistant.appointments.doctors.flatMap((doctor) => {
+    const name = compactAppointmentText(doctor.name.replace(/^(?:dr|doctor)\.?\s*/i, ''));
+    if (!name || !requestedName.includes(name)) return [];
+    return doctor.slots.flatMap((slot) => {
+      const slotTimes = appointmentTimes(slot.label);
+      return slotTimes.length === 2 && slotTimes[0] === requestedTimes[0] && slotTimes[1] === requestedTimes[1]
+        ? [{ doctor, slot }]
+        : [];
+    });
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function latestExplicitAppointmentOffer(messages: Message[]): AppointmentChoice | null {
+  const latestAssistant = [...messages].reverse().find((message) => message.role === 'assistant');
+  if (!latestAssistant?.appointments) return null;
+  const answer = compactAppointmentText(latestAssistant.text);
+  const matches = latestAssistant.appointments.doctors.flatMap((doctor) => {
+    const name = compactAppointmentText(doctor.name);
+    if (!name || !answer.includes(name)) return [];
+    return doctor.slots.flatMap((slot) => {
+      const date = new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'Asia/Kolkata' }).format(new Date(slot.start));
+      const dayMatch = answer.includes(compactAppointmentText(date));
+      const timeMatch = answer.includes(compactAppointmentText(slot.label));
+      return dayMatch && timeMatch ? [{ doctor, slot }] : [];
+    });
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
 const starter: Message[] = [
   { role: 'assistant', text: "Hi, welcome to Care Desk. Tell me what’s been bothering you, and I’ll ask a few questions to understand which care team may be right for you. If you’d like, I can then help you find a doctor and book an available appointment.", time: '9:41 AM' },
 ];
@@ -44,7 +94,6 @@ function App() {
   const [signedIn, setSignedIn] = useState(false);
   const [sessionToken, setSessionToken] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
-  const [startupPhase, setStartupPhase] = useState<StartupPhase>('idle');
   const [authError, setAuthError] = useState('');
   const [authNotice, setAuthNotice] = useState('');
   const [messages, setMessages] = useState<Message[]>(starter);
@@ -53,16 +102,19 @@ function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [conversationId, setConversationId] = useState<string | null>(null);
+  const [pendingAppointment, setPendingAppointment] = useState<AppointmentChoice | null>(null);
+  const [bookingError, setBookingError] = useState('');
+  const [appointmentRefreshKey, setAppointmentRefreshKey] = useState(0);
+  const [appointmentOpen, setAppointmentOpen] = useState(false);
   const [tracesOpen, setTracesOpen] = useState(false);
+  const [appointmentDoctorIds, setAppointmentDoctorIds] = useState<string[]>([]);
   const chatSocketRef = useRef<Socket | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
-  const startupOverlayRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const savedToken = window.localStorage.getItem(sessionTokenKey);
     if (!savedToken) return;
-    setStartupPhase('api');
     fetch(`${apiBaseUrl}/auth/session`, { headers: { Authorization: `Bearer ${savedToken}` } })
       .then(async (response) => {
         if (!response.ok) throw new Error('session expired');
@@ -74,12 +126,10 @@ function App() {
         setFullName(user.full_name);
         setRole(user.role);
         setSignedIn(true);
-        setStartupPhase('socket');
         logAuthEvent('session_restored');
       })
       .catch(() => {
         window.localStorage.removeItem(sessionTokenKey);
-        setStartupPhase('idle');
         logAuthEvent('session_restore_failed');
       });
   }, []);
@@ -91,7 +141,6 @@ function App() {
       return;
     }
 
-    setStartupPhase('socket');
     const socket = io(socketServerUrl, {
       path: '/socket.io',
       auth: { token: sessionToken },
@@ -100,14 +149,8 @@ function App() {
       reconnection: true,
     });
     chatSocketRef.current = socket;
-    socket.on('connect', () => {
-      logAuthEvent('chat_socket_connected');
-      setStartupPhase('idle');
-    });
-    socket.on('connect_error', () => {
-      logAuthEvent('chat_socket_connect_failed');
-      setStartupPhase('idle');
-    });
+    socket.on('connect', () => logAuthEvent('chat_socket_connected'));
+    socket.on('connect_error', () => logAuthEvent('chat_socket_connect_failed'));
 
     return () => {
       if (chatSocketRef.current === socket) chatSocketRef.current = null;
@@ -121,22 +164,10 @@ function App() {
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }); }, [messages, busy]);
 
-  useEffect(() => {
-    if (startupPhase === 'idle') return;
-    startupOverlayRef.current?.focus();
-    const blockBackgroundKeyboard = (event: KeyboardEvent) => {
-      event.preventDefault();
-      event.stopPropagation();
-    };
-    document.addEventListener('keydown', blockBackgroundKeyboard, true);
-    return () => document.removeEventListener('keydown', blockBackgroundKeyboard, true);
-  }, [startupPhase]);
-
   async function submitAuth(event: FormEvent) {
     event.preventDefault(); setAuthError(''); setAuthNotice('');
     const normalizedEmail = email.trim().toLowerCase();
     setAuthBusy(true);
-    setStartupPhase('api');
     try {
       const signingUp = authMode === 'signup';
       const loginRole: Role = authMode === 'admin' ? 'admin' : 'patient';
@@ -159,7 +190,6 @@ function App() {
         setPassword('');
         setAuthMode('login');
         setAuthNotice('Account created. Sign in with your email and password.');
-        setStartupPhase('idle');
       } else {
         logAuthEvent('signin_succeeded', { role: result.user.role });
         window.localStorage.setItem(sessionTokenKey, result.accessToken);
@@ -169,12 +199,10 @@ function App() {
         setRole(result.user.role);
         setPassword('');
         setSignedIn(true);
-        setStartupPhase('socket');
         setArea(result.user.role === 'admin' ? 'models' : 'chat');
         setAuthMode(null);
       }
     } catch (error) {
-      setStartupPhase('idle');
       logAuthEvent('auth_request_failed', { mode: authMode ?? 'unknown' });
       setAuthError(error instanceof Error ? error.message : 'Could not sign in. Please try again.');
     } finally {
@@ -188,8 +216,7 @@ function App() {
     }
     window.localStorage.removeItem(sessionTokenKey);
     setSessionToken(''); setSignedIn(false); setRole('patient'); setMenuOpen(false); setHeaderMenuOpen(false);
-    setStartupPhase('idle');
-    setArea('chat');
+    setArea('chat'); setPendingAppointment(null); setBookingError('');
     logAuthEvent('signed_out');
   }
 
@@ -201,6 +228,15 @@ function App() {
     }
     const clean = text.trim(); if (!clean || busy) return;
     if (!sessionToken) { setSignedIn(false); setAuthMode('login'); setAuthError('Your session expired. Sign in again.'); return; }
+    const confirmsBookingInChat = /^(?:(?:please\s+)?confirm(?:\s+(?:the\s+)?(?:booking|appointment))?|confirm\s+it|book\s+this\s+appointment|i\s+confirm(?:\s+the\s+booking)?|yes[, ]+(?:please[, ]+)?(?:confirm|book(?:\s+it)?))\s*[.!]*$/i.test(clean);
+    const directBookingRequest = /\b(?:book|schedule|reserve)\b/i.test(clean);
+    const namedAppointment = appointmentNamedInChat(messages, clean);
+    const latestOffer = [...messages].reverse().find((message) => message.role === 'assistant' && message.appointments);
+    const patientWasAskedToChoose = Boolean(latestOffer && /(?:which doctor|exact time slot|let me know.*(?:doctor|time)|choose.*(?:doctor|slot)|prefer)/i.test(latestOffer.text));
+    const appointmentToConfirm = pendingAppointment
+      ?? namedAppointment
+      ?? (confirmsBookingInChat ? latestExplicitAppointmentOffer(messages) : null);
+    const shouldBookFromChat = confirmsBookingInChat || Boolean(namedAppointment && (directBookingRequest || patientWasAskedToChoose));
     const now = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
     setMessages((old) => [...old, { role: 'user', text: clean, time: now }]);
     setDraft(''); setBusy(true);
@@ -225,6 +261,14 @@ function App() {
       socket.timeout(30000).emit('chat:send', {
         conversationId,
         content: clean,
+        ...(shouldBookFromChat ? {
+          confirmBooking: true,
+          ...(appointmentToConfirm ? { appointmentSelection: {
+            doctorId: appointmentToConfirm.doctor.id,
+            startDateTime: appointmentToConfirm.slot.start,
+            endDateTime: appointmentToConfirm.slot.end,
+          } } : {}),
+        } : {}),
       }, (timeoutError: Error | null, response: ChatAck) => {
         if (completed) return;
         if (timeoutError || !response?.ok || !response.data) {
@@ -241,6 +285,20 @@ function App() {
           sources: response.data!.assistantMessage.sources,
           appointments: response.data!.assistantMessage.appointments,
         }]);
+        if (response.data.assistantMessage.appointments) {
+          const doctorIds = response.data.assistantMessage.appointments.doctors.map((doctor) => doctor.id);
+          setAppointmentDoctorIds(doctorIds);
+          if (doctorIds.length) setAppointmentOpen(true);
+        }
+        if (response.data.assistantMessage.bookingConfirmed) {
+          setPendingAppointment(null);
+          setAppointmentOpen(false);
+          setAppointmentDoctorIds([]);
+          setBookingError('');
+          setAppointmentRefreshKey((key) => key + 1);
+        } else if (shouldBookFromChat) {
+          setAppointmentRefreshKey((key) => key + 1);
+        }
         logAuthEvent('chat_socket_send_succeeded');
         setBusy(false);
       });
@@ -264,7 +322,7 @@ function App() {
     if (!socket.active) socket.connect();
   }
 
-  function startNewChat() { setMessages(starter); setConversationId(null); setTracesOpen(false); setArea('chat'); }
+  function startNewChat() { setMessages(starter); setConversationId(null); setAppointmentOpen(false); setTracesOpen(false); setAppointmentDoctorIds([]); setPendingAppointment(null); setBookingError(''); setArea('chat'); }
 
   const isAdmin = role === 'admin';
   return <div className="app-shell">
@@ -285,7 +343,7 @@ function App() {
     <main className="main-area">
       <header className="topbar"><div className="breadcrumbs"><span>Care Desk</span><span className="crumb-slash">/</span><strong>{areaLabel(area)}</strong></div><div className="top-actions"><span className="privacy-status"><span className="status-dot" />{signedIn ? 'Signed-in account' : 'Demo · not saved'}</span>{!signedIn ? <button className="auth-entry" onClick={() => { setAuthError(''); setAuthNotice(''); setAuthMode('login'); }}>Log in / Sign up</button> : <><button className="icon-button" aria-label="Notifications"><Bell size={18} /><i /></button><div className="header-profile-wrap"><button className="top-avatar top-avatar-button" aria-label="Profile menu" aria-expanded={headerMenuOpen} onClick={() => setHeaderMenuOpen((open) => !open)}>{email ? email[0].toUpperCase() : 'U'}</button>{headerMenuOpen && <div className="profile-menu header-profile-menu"><div className="profile-menu-email">{email}</div><button onClick={signOut}><LogOut size={15} /> Log out</button></div>}</div></>}</div></header>
       {!signedIn && <div className="demo-banner"><Info size={15} /><span>You’re exploring a demo. Sign in to save your conversations.</span><button onClick={() => setAuthMode('signup')}>Create an account <ArrowUpRight size={13} /></button><button className="banner-close" aria-label="Dismiss demo message" onClick={(e) => e.currentTarget.parentElement?.remove()}><X size={14} /></button></div>}
-      {area === 'chat' ? <div className="chat-layout"><section className="chat-column"><div className="chat-heading"><div><span className="eyebrow">YOUR CARE COMPANION</span><h1>How are you feeling today?</h1><p>Tell us what’s going on. We’ll help you take the next step.</p></div><div className="chat-heading-tools">{conversationId && <div className="chat-session-badge"><span>SESSION ID</span><code>{conversationId}</code></div>}{isAdmin && <button className={`chat-traces-button ${tracesOpen ? "active" : ""}`} onClick={() => setTracesOpen((open) => !open)} aria-expanded={tracesOpen}><Activity size={15} /> Traces</button>}</div></div><div className="conversation" aria-live="polite" aria-label="Care conversation"><div className="date-divider"><span /> TODAY <span /></div>{messages.map((message, index) => <article key={`${index}-${message.time}`} className={`message-row ${message.role}`}><div className={`message-avatar ${message.role === 'assistant' ? 'bot-avatar' : 'user-avatar'}`}>{message.role === 'assistant' ? <HeartPulse size={17} /> : (email?.[0]?.toUpperCase() ?? 'G')}</div><div className="message-content"><div className="message-meta"><strong>{message.role === 'assistant' ? 'Care Desk' : 'You'}</strong><time>{message.time}</time></div><div className="bubble">{message.text}</div>{message.sources && message.sources.length > 0 && <div className="message-sources"><strong>References</strong>{message.sources.map((source, sourceIndex) => <a key={`${source.url}-${sourceIndex}`} href={source.url} target="_blank" rel="noreferrer">{sourceIndex + 1}. {source.title}<ArrowUpRight size={12} /></a>)}</div>}</div></article>)}{busy && <div className="message-row assistant"><div className="message-avatar bot-avatar"><HeartPulse size={17} /></div><div className="typing"><span /><span /><span /></div></div>}<div ref={endRef} /></div><div className="composer-wrap"><div className="composer"><textarea ref={inputRef} value={draft} onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); } }} rows={1} placeholder="Share what’s been bothering you, or tell us the doctor, date, and time you want…" aria-label="Describe symptoms or request an appointment" /><div className="composer-actions"><span><LockKeyhole size={12} />{signedIn ? 'Signed-in account' : 'Not saved in demo'}</span><button className="send-button" aria-label="Send message" disabled={!draft.trim() || busy} onClick={() => sendMessage()}><Send size={16} /></button></div></div><p className="disclaimer">Care Desk offers care navigation, not medical diagnosis. If this is an emergency, call <strong>108</strong>.</p></div></section><LiveTracePanel open={isAdmin && tracesOpen} sessionId={conversationId} apiBaseUrl={apiBaseUrl} sessionToken={sessionToken} onClose={() => setTracesOpen(false)} /></div> : <AdminView area={area} sessionToken={sessionToken} apiBaseUrl={apiBaseUrl} />}
+      {area === 'chat' ? <div className={appointmentOpen ? "chat-layout with-appointments" : "chat-layout"}><section className="chat-column"><div className="chat-heading"><div><span className="eyebrow">YOUR CARE COMPANION</span><h1>How are you feeling today?</h1><p>Tell us what’s going on. We’ll help you take the next step.</p></div><div className="chat-heading-tools">{conversationId && <div className="chat-session-badge"><span>SESSION ID</span><code>{conversationId}</code></div>}{isAdmin && <button className={`chat-traces-button ${tracesOpen ? "active" : ""}`} onClick={() => setTracesOpen((open) => !open)} aria-expanded={tracesOpen}><Activity size={15} /> Traces</button>}</div></div><div className="conversation" aria-live="polite" aria-label="Care conversation"><div className="date-divider"><span /> TODAY <span /></div>{messages.map((message, index) => <article key={`${index}-${message.time}`} className={`message-row ${message.role}`}><div className={`message-avatar ${message.role === 'assistant' ? 'bot-avatar' : 'user-avatar'}`}>{message.role === 'assistant' ? <HeartPulse size={17} /> : (email?.[0]?.toUpperCase() ?? 'G')}</div><div className="message-content"><div className="message-meta"><strong>{message.role === 'assistant' ? 'Care Desk' : 'You'}</strong><time>{message.time}</time></div><div className="bubble">{message.text}</div>{message.appointments && message.appointments.doctors.length > 0 && <button className="open-appointments-button" onClick={() => { const ids = message.appointments?.doctors.map((doctor) => doctor.id) ?? []; setAppointmentDoctorIds(ids); setAppointmentOpen(true); }}><CalendarDays size={15} /> Browse available doctors and times <ArrowUpRight size={14} /></button>}{message.sources && message.sources.length > 0 && <div className="message-sources"><strong>References</strong>{message.sources.map((source, sourceIndex) => <a key={`${source.url}-${sourceIndex}`} href={source.url} target="_blank" rel="noreferrer">{sourceIndex + 1}. {source.title}<ArrowUpRight size={12} /></a>)}</div>}</div></article>)}{busy && <div className="message-row assistant"><div className="message-avatar bot-avatar"><HeartPulse size={17} /></div><div className="typing"><span /><span /><span /></div></div>}<div ref={endRef} /></div><div className="composer-wrap">{pendingAppointment && <div className="chat-pending-booking"><div><strong>Selected appointment</strong><span>{pendingAppointment.doctor.name} · {pendingAppointment.doctor.specialty}</span><span>{new Intl.DateTimeFormat('en-IN', { dateStyle: 'full', timeZone: 'Asia/Kolkata' }).format(new Date(pendingAppointment.slot.start))} · {pendingAppointment.slot.label} IST</span><small>Type “confirm booking” in the chat to send the calendar invitation.</small>{bookingError && <small className="chat-booking-error">{bookingError}</small>}</div><button type="button" onClick={() => { setPendingAppointment(null); setBookingError(''); }} aria-label="Clear selected appointment"><X size={16} /></button></div>}<div className="composer"><textarea ref={inputRef} value={draft} onChange={(e) => setDraft(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); } }} rows={1} placeholder={pendingAppointment ? 'Type “confirm booking” to book this slot…' : 'Share what’s been bothering you…'} aria-label="Describe symptoms or confirm selected appointment" /><div className="composer-actions"><span><LockKeyhole size={12} />{signedIn ? 'Signed-in account' : 'Not saved in demo'}</span><button className="send-button" aria-label="Send message" disabled={!draft.trim() || busy} onClick={() => sendMessage()}><Send size={16} /></button></div></div><p className="disclaimer">Care Desk offers care navigation, not medical diagnosis. If this is an emergency, call <strong>108</strong>.</p></div></section><AppointmentSidebar open={appointmentOpen} apiBaseUrl={apiBaseUrl} token={signedIn ? sessionToken : ''} refreshKey={appointmentRefreshKey} doctorIds={appointmentDoctorIds} onChoose={(choice) => { setBookingError(''); setPendingAppointment(choice); setAppointmentOpen(false); }} onClose={() => setAppointmentOpen(false)} /><LiveTracePanel open={isAdmin && tracesOpen} sessionId={conversationId} apiBaseUrl={apiBaseUrl} sessionToken={sessionToken} onClose={() => setTracesOpen(false)} /></div> : <AdminView area={area} sessionToken={sessionToken} apiBaseUrl={apiBaseUrl} />}
     </main>
     {authMode && <AuthDialog
       mode={authMode}
@@ -302,8 +360,7 @@ function App() {
       onSubmit={submitAuth}
       onToggleMode={(mode) => { setAuthMode(mode); setAuthError(''); setAuthNotice(''); setPassword(''); }}
     />}
-    <div className="mobile-nav"><button onClick={() => setArea('chat')} className={area === 'chat' ? 'selected' : ''}><MessageCircle size={18} />Chat</button><button onClick={() => setMenuOpen(!menuOpen)}><UserRound size={18} />Profile</button></div>
-    {startupPhase !== 'idle' && <div className="startup-loading-screen" ref={startupOverlayRef} tabIndex={-1} role="status" aria-live="polite" aria-label={startupPhase === 'api' ? 'Getting things ready for you' : 'Preparing your chat window'}><div className="startup-loading-content"><span className="startup-loading-spinner" aria-hidden="true" /><p>{startupPhase === 'api' ? 'Getting things ready for you' : 'Preparing your chat window'}</p></div></div>}
+    <div className="mobile-nav"><button onClick={() => setArea('chat')} className={area === 'chat' ? 'selected' : ''}><MessageCircle size={18} />Chat</button><button onClick={() => setAuthMode('signup')}><CalendarDays size={18} />Appointments</button><button onClick={() => setMenuOpen(!menuOpen)}><UserRound size={18} />Profile</button></div>
   </div>;
 }
 
