@@ -89,7 +89,7 @@ export default function AgentPrompts({ apiBaseUrl, sessionToken }: { apiBaseUrl:
   }
 
   return <div className="admin-page agent-prompts-page">
-    <header className="agent-prompts-heading"><div><span className="eyebrow">ASSISTANT BEHAVIOR</span><h1>Agent prompts</h1><p>Supervisor handles symptom clarification and care routing; Appointment Scheduler handles confirmed booking requests. Use Goal, Do’s, and Don’ts for each prompt.</p></div><span className="prompt-db-badge"><ShieldCheck size={14} /> Stored in Supabase</span></header>
+    <header className="agent-prompts-heading"><div><span className="eyebrow">ASSISTANT BEHAVIOR</span><h1>Agent prompts</h1><p>Supervisor handles symptom clarification, care routing, and appointment requests. The backend verifies calendar availability and formats the returned slots.</p></div><span className="prompt-db-badge"><ShieldCheck size={14} /> Stored in Supabase</span></header>
     {error && <div className="prompt-alert error"><AlertCircle size={15} />{error}</div>}
     {notice && <div className="prompt-alert success"><Check size={15} />{notice}</div>}
     {loading ? <div className="prompt-loading"><LoaderCircle className="prompt-spin" size={20} /> Loading prompts…</div> : !selected ? <section className="panel prompt-empty">No agent prompts were found. Run <code>prompts.sql</code> and <code>agents.sql</code> in Supabase.</section> : <>

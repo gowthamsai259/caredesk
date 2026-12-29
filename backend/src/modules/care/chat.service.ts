@@ -1,12 +1,8 @@
-import { ConflictException, ForbiddenException, HttpException, Injectable, InternalServerErrorException, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { ForbiddenException, HttpException, Injectable, InternalServerErrorException, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
-import { HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages';
-import { tool } from '@langchain/core/tools';
-import type { StructuredToolInterface } from '@langchain/core/tools';
-import { z } from 'zod';
-import { AgentPromptService, type AgentPromptKey } from '../admin/agent-prompt.service';
+import { AgentPromptService } from '../admin/agent-prompt.service';
 import { DirectoryService } from '../admin/directory.service';
 import { ModelSettingsService } from '../admin/model-settings.service';
 import { TraceService } from '../admin/trace.service';
@@ -17,7 +13,7 @@ import type { ChatMessageDto } from './chat-message.dto';
 type ConversationMessage = { role: 'user' | 'assistant'; content: string; metadata?: Record<string, unknown> | null };
 type SourceReference = { title: string; url: string };
 type SupervisorAction = 'ask_symptoms' | 'search_references' | 'route_department' | 'schedule_appointment' | 'urgent_guidance' | 'respond';
-type SupervisorDecision = { action: SupervisorAction; task?: string; query?: string; response?: string; recommendedDepartmentId?: string; confirmedBooking: boolean };
+type SupervisorDecision = { action: SupervisorAction; task?: string; query?: string; response?: string; recommendedDepartmentId?: string; requestedAppointmentDate?: string; requestedAppointmentTime?: string; confirmedBooking: boolean };
 type ToolObservation = { tool: string; success: boolean; request: Record<string, unknown>; result?: unknown; error?: string };
 type DirectoryDoctor = { id: string; department_id: string; full_name: string; specialty: string; email: string | null; bio: string; active: boolean };
 type DirectoryDepartment = { id: string; name: string; description: string; active: boolean };
@@ -25,10 +21,15 @@ type DirectoryDepartment = { id: string; name: string; description: string; acti
 const supervisorActions = new Set<SupervisorAction>(['ask_symptoms', 'search_references', 'route_department', 'schedule_appointment', 'urgent_guidance', 'respond']);
 
 const CareGraphState = Annotation.Root({
+  userId: Annotation<string>(),
+  conversationId: Annotation<string>(),
+  supervisorPrompt: Annotation<string>(),
+  decisionContract: Annotation<string>(),
   history: Annotation<ConversationMessage[]>(),
   observations: Annotation<ToolObservation[]>(),
   passages: Annotation<KnowledgePassage[]>(),
   activeDepartments: Annotation<Array<Pick<DirectoryDepartment, 'id' | 'name' | 'description'>>>(),
+  activeDoctors: Annotation<DirectoryDoctor[]>(),
   recommendedDepartment: Annotation<Pick<DirectoryDepartment, 'id' | 'name' | 'description'> | null>(),
   routingSearchCompleted: Annotation<boolean>(),
   decision: Annotation<SupervisorDecision>(),
@@ -37,13 +38,13 @@ const CareGraphState = Annotation.Root({
   promptSource: Annotation<string>(),
   urgent: Annotation<boolean>(),
   appointments: Annotation<AppointmentAvailability | null>(),
-  bookingConfirmed: Annotation<boolean>(),
 });
 
 @Injectable()
 export class ChatService {
   private readonly logger = new Logger(ChatService.name);
   private databaseClient: SupabaseClient | null = null;
+  private conversationGraph!: ReturnType<ChatService['createConversationGraph']>;
 
   constructor(
     private readonly config: ConfigService,
@@ -53,7 +54,9 @@ export class ChatService {
     private readonly prompts: AgentPromptService,
     private readonly directory: DirectoryService,
     private readonly appointments: AppointmentsService,
-  ) {}
+  ) {
+    this.conversationGraph = this.createConversationGraph();
+  }
 
   async saveAndReply(userId: string, message: ChatMessageDto) {
     const db = this.client();
@@ -82,7 +85,7 @@ export class ChatService {
     }
     if (message.confirmBooking === true) {
       if (!message.appointmentSelection) {
-        const content = 'Tell me the exact doctor, date, and available appointment time you want in this chat, and I can submit that booking.';
+        const content = 'Choose a doctor and an available time first. Then type “confirm booking” here to book it.';
         const assistantMessage = await this.insertMessage(db, {
           conversation_id: conversationId, user_id: userId, role: 'assistant', content,
           metadata: { route: 'booking_confirmation_needed', booking_confirmed: false },
@@ -121,13 +124,12 @@ export class ChatService {
     const decisionContract = supervisor.settings.decisionContract;
     if (!decisionContract?.trim()) throw new ServiceUnavailableException('Supervisor routing instructions are missing. Reapply agents.sql.');
 
-    const graph = this.createConversationGraph(userId, conversationId, supervisor.prompt, decisionContract, supervisor.source);
-    let result: Awaited<ReturnType<typeof graph.invoke>>;
+    let result: Awaited<ReturnType<typeof this.conversationGraph.invoke>>;
     try {
-      result = await graph.invoke({
-        history, observations: [], passages: [], activeDepartments: [], recommendedDepartment: this.latestRecommendedDepartment(history), routingSearchCompleted: false, decision: { action: 'respond', confirmedBooking: false },
+      result = await this.conversationGraph.invoke({
+        userId, conversationId, supervisorPrompt: supervisor.prompt, decisionContract,
+        history, observations: [], passages: [], activeDepartments: [], activeDoctors: [], recommendedDepartment: this.latestRecommendedDepartment(history), routingSearchCompleted: false, decision: { action: 'respond', confirmedBooking: false },
         reply: '', route: '', promptSource: supervisor.source, urgent: false, appointments: null,
-        bookingConfirmed: false,
       }, {
         recursionLimit: 12,
         configurable: { thread_id: conversationId },
@@ -150,18 +152,19 @@ export class ChatService {
       user_id: userId,
       role: 'assistant',
       content: result.reply.trim(),
-      metadata: { route: result.route, prompt_source: result.promptSource, sources, urgent: result.urgent, appointments: result.appointments ?? null, booking_confirmed: result.bookingConfirmed, recommended_department: result.recommendedDepartment ?? null },
+      metadata: { route: result.route, prompt_source: result.promptSource, sources, urgent: result.urgent, appointments: result.appointments ?? null, recommended_department: result.recommendedDepartment ?? null },
     });
-    return { conversationId, sessionId: conversationId, userMessage, assistantMessage: { ...assistantMessage, kind: result.urgent ? 'urgent' : undefined, sources, appointments: result.appointments ?? undefined, bookingConfirmed: result.bookingConfirmed } };
+    return { conversationId, sessionId: conversationId, userMessage, assistantMessage: { ...assistantMessage, kind: result.urgent ? 'urgent' : undefined, sources, appointments: result.appointments ?? undefined } };
   }
 
-  private createConversationGraph(userId: string, conversationId: string, supervisorPrompt: string, decisionContract: string, promptSource: string) {
+  private createConversationGraph() {
     const graph = new StateGraph(CareGraphState)
       .addNode('supervisor', async (state) => {
         const urgentGuidanceAlreadySent = state.history.some((message) => message.role === 'assistant' && message.metadata?.urgent === true);
-        const directory = await this.directory.list() as { departments: DirectoryDepartment[] };
+        const directory = await this.directory.list() as { departments: DirectoryDepartment[]; doctors: DirectoryDoctor[] };
         const activeDepartments = directory.departments.filter((department) => department.active).map(({ id, name, description }) => ({ id, name, description }));
-        let decision = await this.askSupervisor(supervisorPrompt, decisionContract, state.history, state.observations, state.passages, activeDepartments, state.recommendedDepartment, urgentGuidanceAlreadySent, state.routingSearchCompleted, { userId, conversationId });
+        const activeDoctors = directory.doctors.filter((doctor) => doctor.active);
+        let decision = await this.askSupervisor(state.supervisorPrompt, state.decisionContract, state.history, state.observations, state.passages, activeDepartments, state.recommendedDepartment, urgentGuidanceAlreadySent, state.routingSearchCompleted, { userId: state.userId, conversationId: state.conversationId });
         if (state.routingSearchCompleted && decision.action === 'route_department') {
           decision = {
             action: 'respond', confirmedBooking: false,
@@ -185,8 +188,9 @@ export class ChatService {
           reply: decision.action === 'respond' || decision.action === 'urgent_guidance' || decision.action === 'ask_symptoms' ? this.requireResponse(decision.response, decision.action) : '',
           urgent: decision.action === 'urgent_guidance',
           activeDepartments,
+          activeDoctors,
           recommendedDepartment,
-          promptSource,
+          promptSource: state.promptSource,
         };
       })
       .addNode('search_references', async (state) => {
@@ -198,11 +202,11 @@ export class ChatService {
         try {
           const passages = await this.knowledge.search(query, 5);
           const result = { passages };
-          await this.traces.record({ userId, conversationId, eventType: 'tool_call', name: 'pinecone.search', status: 'success', request, response: result, startedAt, durationMs: Date.now() - started });
+          await this.traces.record({ userId: state.userId, conversationId: state.conversationId, eventType: 'tool_call', name: 'pinecone.search', status: 'success', request, response: result, startedAt, durationMs: Date.now() - started });
           return { passages: [...state.passages, ...passages], observations: [...state.observations, { tool: 'pinecone.search', success: true, request, result }] };
         } catch (error) {
           const errorText = error instanceof Error ? error.message : 'Reference search failed.';
-          await this.traces.record({ userId, conversationId, eventType: 'tool_call', name: 'pinecone.search', status: 'failed', request, error: errorText, startedAt, durationMs: Date.now() - started });
+          await this.traces.record({ userId: state.userId, conversationId: state.conversationId, eventType: 'tool_call', name: 'pinecone.search', status: 'failed', request, error: errorText, startedAt, durationMs: Date.now() - started });
           return { observations: [...state.observations, { tool: 'pinecone.search', success: false, request, error: errorText }] };
         }
       })
@@ -220,31 +224,52 @@ export class ChatService {
           const directory = await this.directory.list() as { departments: DirectoryDepartment[] };
           const activeDepartments = directory.departments.filter((department) => department.active).map(({ id, name, description }) => ({ id, name, description }));
           const result = { rawMatchCount: retrieved.length, rawMatches: retrieved, activeDepartments };
-          await this.traces.record({ userId, conversationId, eventType: 'tool_call', name: 'pinecone.medlineplus.department_search', status: 'success', request, response: result, startedAt, durationMs: Date.now() - started });
+          await this.traces.record({ userId: state.userId, conversationId: state.conversationId, eventType: 'tool_call', name: 'pinecone.medlineplus.department_search', status: 'success', request, response: result, startedAt, durationMs: Date.now() - started });
           return { passages: [...state.passages, ...retrieved], activeDepartments, recommendedDepartment: null, routingSearchCompleted: true, observations: [...state.observations, { tool: 'pinecone.medlineplus.department_search', success: true, request, result }] };
         } catch (error) {
           const errorText = error instanceof Error ? error.message : 'Department routing search failed.';
-          await this.traces.record({ userId, conversationId, eventType: 'tool_call', name: 'pinecone.medlineplus.department_search', status: 'failed', request, error: errorText, startedAt, durationMs: Date.now() - started });
+          await this.traces.record({ userId: state.userId, conversationId: state.conversationId, eventType: 'tool_call', name: 'pinecone.medlineplus.department_search', status: 'failed', request, error: errorText, startedAt, durationMs: Date.now() - started });
           return { routingSearchCompleted: true, observations: [...state.observations, { tool: 'pinecone.medlineplus.department_search', success: false, request, error: errorText }] };
         }
       })
-      .addNode('appointment_scheduler', async (state) => {
-        const agent = await this.prompts.resolve('appointment_scheduler', userId);
-        const result = await this.runSchedulerAgent(agent.prompt, state.history, state.observations, state.recommendedDepartment, userId, conversationId);
-        return { reply: result.reply, promptSource: agent.source, appointments: result.appointments ?? null, bookingConfirmed: result.bookingConfirmed ?? false };
+      .addNode('appointment_availability', async (state) => {
+        if (!state.recommendedDepartment) {
+          return { reply: 'I could not verify a suitable department, so I cannot check appointment availability yet.', appointments: null };
+        }
+        const doctors = state.activeDoctors.filter((doctor) => doctor.department_id === state.recommendedDepartment?.id);
+        const startedAt = new Date().toISOString();
+        const started = Date.now();
+        const request = {
+          departmentId: state.recommendedDepartment.id,
+          requestedDate: state.decision.requestedAppointmentDate ?? null,
+          requestedTime: state.decision.requestedAppointmentTime ?? null,
+          doctorIds: doctors.map((doctor) => doctor.id),
+        };
+        try {
+          const availability = await this.appointments.availability(state.decision.requestedAppointmentDate, doctors.map((doctor) => doctor.id));
+          const response = { appointmentDate: availability.date, availableSlots: availability.doctors.flatMap((doctor) => doctor.slots.map((slot) => ({ doctorId: doctor.id, doctorName: doctor.name, specialty: doctor.specialty, department: doctor.department, slot }))), error: availability.error };
+          await this.traces.record({ userId: state.userId, conversationId: state.conversationId, eventType: 'tool_call', name: 'appointments.availability', status: availability.error ? 'failed' : 'success', request, response, error: availability.error, startedAt, durationMs: Date.now() - started });
+          return { reply: this.formatAvailabilityReply(state.recommendedDepartment.name, availability, state.decision.requestedAppointmentTime), appointments: availability };
+        } catch (error) {
+          const errorText = error instanceof Error ? error.message : 'Calendar availability check failed.';
+          await this.traces.record({ userId: state.userId, conversationId: state.conversationId, eventType: 'tool_call', name: 'appointments.availability', status: 'failed', request, error: errorText, startedAt, durationMs: Date.now() - started });
+          return { reply: error instanceof HttpException && error.getStatus() === 409
+            ? `${errorText} Please give me another date within the next seven days.`
+            : 'I could not check the shared clinic calendar right now. Please try again shortly.', appointments: null };
+        }
       })
       .addConditionalEdges('supervisor', (state) => state.decision.action, {
         ask_symptoms: END,
         search_references: 'search_references',
         route_department: 'route_department',
-        schedule_appointment: 'appointment_scheduler',
+        schedule_appointment: 'appointment_availability',
         urgent_guidance: END,
         respond: END,
       })
       .addEdge(START, 'supervisor')
       .addEdge('search_references', 'supervisor')
       .addEdge('route_department', 'supervisor')
-      .addEdge('appointment_scheduler', END);
+      .addEdge('appointment_availability', END);
     return graph.compile();
   }
 
@@ -263,6 +288,7 @@ export class ChatService {
     const input = JSON.stringify({
       conversation: this.serializeHistory(history),
       latestPatientMessage: [...history].reverse().find((item) => item.role === 'user')?.content ?? '',
+      currentClinicDate: new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date()),
       toolResults,
       healthReferences: passages,
       activeDepartments,
@@ -270,136 +296,44 @@ export class ChatService {
       urgentGuidanceAlreadySent,
       routingSearchCompleted,
     });
-    const runtimeInstructions = 'Workflow rules: First consider whether the complete symptom history requires urgent guidance; do this before choosing any retrieval or scheduling action. For ask_symptoms, write the next concise, focused patient-facing question in response. Do not delegate to another symptom agent. For route_department, query Pinecone only after enough symptom information has been collected. Set query to one concise sentence summarizing only patient-reported symptoms and relevant details; do not copy the full conversation or add inferred facts. After retrieval, use the returned health-reference passages and the supplied active department list to select one department. Never claim a diagnosis. Return its exact department ID in recommendedDepartmentId only when the reference evidence and department description support the match. If the search returned no useful passages or no active department is supported, do not select a department; ask one useful follow-up or explain that a safe match is unavailable. If routingSearchCompleted is true, use the supplied results and do not request another search in this turn. Schedule only when the patient has agreed and a recommendedDepartment is already present. If the patient confirms one exact doctor/date/time offer from the immediately preceding assistant message, select schedule_appointment so the Appointment Scheduler can call its booking tool; do not send the patient back through availability lookup. A general yes to an offer to look for appointment options means search only. Never say a booking is processing, waiting, or complete unless the backend has actually returned that booking status. If urgentGuidanceAlreadySent is true, do not repeat a generic urgent warning or emergency number on every turn. Continue answering the patient’s latest request and keep normal care navigation available. If the patient says they are already going for care or asks what to do while traveling, respond directly and briefly; do not restart symptom triage or block the conversation. Use urgent_guidance again only if they report a new or clearly worsening emergency symptom. Never tell them symptoms are safe or that they can delay in-person care.';
+    const runtimeInstructions = 'Workflow rules: First consider whether the complete symptom history requires urgent guidance; do this before choosing any retrieval or scheduling action. Return one JSON object with the configured decision fields plus requestedAppointmentDate and requestedAppointmentTime. These runtime rules and fields supersede older configured instructions about a separate Appointment Scheduler, booking tools, or UI selection. For ask_symptoms, write one concise, focused patient-facing question in response. For route_department, query Pinecone only after enough symptom information has been collected. Set query to one concise sentence summarizing only patient-reported symptoms and relevant details; do not copy the full conversation or add inferred facts. After retrieval, use the returned health-reference passages and active department list to select one supported department. Never claim a diagnosis. Return the exact department ID only when the reference evidence and department description support the match. If the search returned no useful passages or no active department is supported, ask one useful follow-up or explain that a safe match is unavailable. If routingSearchCompleted is true, use supplied results and do not request another search in this turn. Choose schedule_appointment only when the full conversation shows that the patient wants to check appointment availability and a recommendedDepartment is present. For this action, return requestedAppointmentDate as YYYY-MM-DD only if the patient stated a date; resolve relative dates against currentClinicDate. Return requestedAppointmentTime in a clear 12-hour form such as 4:00 PM only if the patient stated an exact time. Set either field to null when the patient did not specify it. Never invent a date or time. The backend will check the selected department’s calendar and compose the availability reply from verified slots; do not write availability results yourself. If the patient is uncertain or does not know which date/time they want, choose respond and ask a concise clarifying question; do not call availability yet. If urgentGuidanceAlreadySent is true, do not repeat a generic urgent warning or emergency number on every turn. Continue answering the patient’s latest request and keep normal care navigation available. If the patient says they are already going for care or asks what to do while traveling, respond directly and briefly; do not restart symptom triage or block the conversation. Use urgent_guidance again only if they report a new or clearly worsening emergency symptom. Never tell them symptoms are safe or that they can delay in-person care. Never claim a booking is processing, waiting, or complete unless the backend has actually returned that booking status.';
     const result = await this.models.generateCareResponse(`${systemPrompt}\n\n${decisionContract}\n\n${runtimeInstructions}`, input, { ...traceContext, agentName: 'supervisor' });
     return this.parseDecision(result.content);
   }
 
-  private async runSchedulerAgent(
-    systemPrompt: string,
-    history: ConversationMessage[],
-    observations: ToolObservation[],
-    recommendedDepartment: Pick<DirectoryDepartment, 'id' | 'name' | 'description'> | null,
-    userId: string,
-    conversationId: string,
-  ): Promise<{ reply: string; appointments?: AppointmentAvailability; bookingConfirmed?: boolean }> {
-    const directory = await this.directory.list() as { departments: DirectoryDepartment[]; doctors: DirectoryDoctor[] };
-    const doctors = directory.doctors.filter((doctor) => doctor.active);
-    const departments = directory.departments.filter((department) => department.active);
-    const departmentById = new Map(departments.map((department) => [department.id, department]));
-    const recommendedDepartmentId = recommendedDepartment?.id;
-    const selectedDepartment = recommendedDepartmentId ? departmentById.get(recommendedDepartmentId) : undefined;
-    if (!selectedDepartment) return { reply: 'I could not verify the recommended department in the active clinic directory. Please try again or contact the clinic for help.' };
-    let appointmentOptions = this.latestAppointmentOffer(history);
-    let bookingResult: Awaited<ReturnType<AppointmentsService['book']>> | undefined;
-    let bookingAttempted = false;
+  private formatAvailabilityReply(department: string, availability: AppointmentAvailability, requestedTime?: string) {
+    const dateLabel = new Intl.DateTimeFormat('en-IN', {
+      weekday: 'long', month: 'long', day: 'numeric', year: 'numeric', timeZone: 'Asia/Kolkata',
+    }).format(new Date(`${availability.date}T12:00:00+05:30`));
+    if (availability.error) return 'I could not check the shared clinic calendar right now. Please try again shortly.';
 
-    const clinicianTool = tool(async ({ departmentId, date }) => {
-      const selectedDepartment = departmentById.get(departmentId);
-      if (!selectedDepartment || departmentId !== recommendedDepartmentId) throw new Error('Choose only the department recommended by the Supervisor from the retrieved health references.');
-      let matchedDoctors = doctors.filter((doctor) => doctor.department_id === selectedDepartment.id);
-      let availability = await this.appointments.availability(date, matchedDoctors.map((doctor) => doctor.id));
-      let availabilityDepartment = selectedDepartment;
-      if (!availability.error && !availability.doctors.some((doctor) => doctor.slots.length > 0)) {
-        const generalMedicine = departments.find((department) => department.name.trim().toLocaleLowerCase() === 'general medicine');
-        if (generalMedicine && generalMedicine.id !== selectedDepartment.id) {
-          const fallbackDoctors = doctors.filter((doctor) => doctor.department_id === generalMedicine.id);
-          if (fallbackDoctors.length) {
-            const fallbackAvailability = await this.appointments.availability(date, fallbackDoctors.map((doctor) => doctor.id));
-            matchedDoctors = fallbackDoctors;
-            availability = fallbackAvailability;
-            availabilityDepartment = generalMedicine;
-          }
-        }
-      }
-      appointmentOptions = availability;
-      return {
-        department: { id: availabilityDepartment.id, name: availabilityDepartment.name },
-        doctors: matchedDoctors.map((doctor) => ({
-          doctorId: doctor.id, doctorName: doctor.full_name, specialty: doctor.specialty,
-          department: availabilityDepartment.name,
-          notes: doctor.bio,
-        })),
-        availableSlots: availability.doctors.map((doctor) => ({ doctorId: doctor.id, doctorName: doctor.name, specialty: doctor.specialty, department: doctor.department, slots: doctor.slots })),
-        appointmentDate: availability.date,
-        timeZone: availability.timeZone,
-        availabilityError: availability.error,
-        usedGeneralMedicineFallback: availabilityDepartment.id !== selectedDepartment.id,
-      };
-    }, { name: 'find_doctors', description: 'Fetch active doctors and open appointment slots for the selected department on the requested date. If it has no open doctors or slots, use the configured General Medicine department as the fallback.', schema: z.object({ departmentId: z.string().uuid().describe('The ID of the one active department selected by the Supervisor.'), date: z.string().optional().describe('Requested appointment date in YYYY-MM-DD format. Use the patient requested date; otherwise use the current date in Asia/Kolkata.') }) });
-
-    const bookingTool = tool(async ({ doctorId, startDateTime, endDateTime }) => {
-      const offered = appointmentOptions ?? this.latestAppointmentOffer(history);
-      const offeredDoctor = offered?.doctors.find((doctor) => doctor.id === doctorId);
-      const offeredSlot = offeredDoctor?.slots.find((slot) => slot.start === startDateTime && slot.end === endDateTime);
-      if (!offeredDoctor || !offeredSlot) throw new ConflictException('Book only a doctor and exact time slot previously offered in this conversation.');
-      bookingAttempted = true;
-      bookingResult = await this.appointments.book(userId, {
-        conversationId,
-        doctorId,
-        startDateTime: offeredSlot.start,
-        endDateTime: offeredSlot.end,
-        confirmed: true,
-      });
-      return {
-        status: 'confirmed',
-        doctor: bookingResult.doctor,
-        specialty: bookingResult.specialty,
-        department: bookingResult.department,
-        startDateTime: bookingResult.startDateTime,
-        endDateTime: bookingResult.endDateTime,
-      };
-    }, { name: 'book_appointment', description: 'Create a calendar appointment only after the patient clearly requests this exact offered slot or confirms an immediately preceding offer containing one exact doctor, date, and time. Never infer confirmation from a general yes to the appointment search.', schema: z.object({ doctorId: z.string().uuid().describe('Doctor ID from a verified appointment offer in this conversation.'), startDateTime: z.string().datetime().describe('Exact start timestamp from the verified appointment offer.'), endDateTime: z.string().datetime().describe('Exact end timestamp from the verified appointment offer.') }) });
-
-    const tools: StructuredToolInterface[] = [clinicianTool, bookingTool];
-
-    const messages: BaseMessage[] = [
-      new SystemMessage(`${systemPrompt}\n\nThis scheduler may use only the find_doctors and book_appointment tools. The LLM must decide from the full conversation whether the patient is asking to search for options, choosing a slot, or affirming a specific booking offer. A general yes to “would you like help finding an appointment?” means search only. A clear affirmative reply to the immediately preceding assistant message that offered one exact doctor, date, and time confirms that slot; call book_appointment directly without repeating find_doctors. If the patient directly requests a specific doctor/date/time that is among verified options, call book_appointment. Use only exact doctor IDs and timestamps from verified appointment offers supplied in the conversation context or returned by find_doctors. If the patient has not selected or confirmed one exact slot, call find_doctors when needed and ask them to choose in chat. Never require a particular confirmation phrase. Never say a booking is processing or complete unless book_appointment returns confirmed. The backend checks that the slot was offered and rechecks calendar availability before creating the event. If booking fails, explain the tool result and do not claim success. Use the single department selected by the Supervisor; if it has no open doctor or slot, the tool may return the configured General Medicine fallback. Clearly label fallback options. Use the patient's requested date in YYYY-MM-DD format or today's date in Asia/Kolkata when they gave none. List available doctors, dates, and times in chat; there is no appointment picker. All doctors use one shared Google Calendar account. Calendar event details are private: never expose event titles or other attendees. Keep event descriptions neutral and omit symptoms and diagnoses.`),
-      new HumanMessage(JSON.stringify({ conversation: this.serializeHistory(history), previouslyOfferedAppointments: this.latestAppointmentOffer(history) ?? null, previousToolResults: observations, supervisorDepartmentSelection: selectedDepartment, task: 'Follow the patient’s latest appointment intent; search only if they have not selected or confirmed an exact offered slot.' })),
-    ];
-    const toolByName = new Map<string, StructuredToolInterface>(tools.map((item) => [item.name, item]));
-    let finalText = '';
-    // LangGraph bounds tool rounds for a single scheduler turn; the model chooses each tool and whether to finish.
-    for (let round = 0; round < 5; round += 1) {
-      const result = await this.models.invokeWithTools(messages, tools, { userId, conversationId, agentName: 'appointment_scheduler' });
-      const calls = result.message.tool_calls ?? [];
-      if (!calls.length) { finalText = this.contentText(result.message.content); break; }
-      messages.push(result.message);
-      for (const [toolIndex, call] of calls.entries()) {
-        const selectedTool = toolByName.get(call.name);
-        const startedAt = new Date().toISOString();
-        const started = Date.now();
-        if (!selectedTool) {
-          const errorText = 'The requested tool "' + call.name + '" is not available. Use only find_doctors or book_appointment.';
-          await this.traces.record({ userId, conversationId, eventType: 'tool_call', name: call.name, status: 'failed', request: call.args, error: errorText, startedAt, durationMs: Date.now() - started });
-          messages.push(new ToolMessage({ content: JSON.stringify({ error: errorText }), tool_call_id: call.id ?? `${call.name}-${round}-${toolIndex}`, status: 'error' }));
-          continue;
-        }
-        try {
-          const toolResult = await selectedTool.invoke(call.args as never);
-          const output = typeof toolResult === 'string' ? toolResult : JSON.stringify(toolResult);
-          await this.traces.record({ userId, conversationId, eventType: 'tool_call', name: call.name, status: 'success', request: call.args, response: toolResult, startedAt, durationMs: Date.now() - started });
-          messages.push(new ToolMessage({ content: output, tool_call_id: call.id ?? `${call.name}-${round}-${toolIndex}` }));
-          if (call.name === 'book_appointment' && bookingResult) break;
-        } catch (error) {
-          const errorText = error instanceof Error ? error.message : 'Calendar tool failed.';
-          await this.traces.record({ userId, conversationId, eventType: 'tool_call', name: call.name, status: 'failed', request: call.args, error: errorText, startedAt, durationMs: Date.now() - started });
-          messages.push(new ToolMessage({ content: JSON.stringify({ error: errorText }), tool_call_id: call.id ?? `${call.name}-${round}-${toolIndex}`, status: 'error' }));
-          if (call.name === 'book_appointment') {
-            bookingAttempted = true;
-            finalText = 'I could not complete the booking. Please choose another available time or try again.';
-            break;
-          }
-        }
-      }
-      if (bookingResult) {
-        finalText = `Your appointment with Dr. ${bookingResult.doctor} (${bookingResult.specialty}) is confirmed for ${new Intl.DateTimeFormat('en-IN', { dateStyle: 'full', timeStyle: 'short', timeZone: 'Asia/Kolkata' }).format(new Date(bookingResult.startDateTime))}. A calendar invitation has been sent to your signed-in email.`;
-        break;
-      }
-      if (bookingAttempted) break;
+    const doctorsWithSlots = availability.doctors.filter((doctor) => doctor.slots.length > 0);
+    if (!doctorsWithSlots.length) {
+      return `There are no open appointment slots in ${department} for ${dateLabel} (India time). Please tell me another date and a time that works for you.`;
     }
-    if (!finalText.trim()) throw new ServiceUnavailableException('The appointment assistant did not finish this request. Please try again.');
-    return { reply: finalText.trim(), appointments: appointmentOptions, bookingConfirmed: Boolean(bookingResult) };
+
+    const normaliseTime = (value: string) => {
+      const match = value.toLowerCase().match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/);
+      if (!match) return undefined;
+      let hour = Number(match[1]);
+      if (match[3] === 'pm' && hour < 12) hour += 12;
+      if (match[3] === 'am' && hour === 12) hour = 0;
+      return `${String(hour).padStart(2, '0')}:${match[2] ?? '00'}`;
+    };
+    const exactTimeDoctors = requestedTime
+      ? doctorsWithSlots.flatMap((doctor) => doctor.slots
+        .filter((slot) => normaliseTime(slot.label) === normaliseTime(requestedTime))
+        .map((slot) => ({ doctor, slot })))
+      : [];
+    const outputDoctors = requestedTime && exactTimeDoctors.length
+      ? exactTimeDoctors.map(({ doctor, slot }) => ({ ...doctor, slots: [slot] }))
+      : doctorsWithSlots;
+    const heading = requestedTime && !exactTimeDoctors.length
+      ? `I could not find an open ${requestedTime} slot for ${dateLabel}. Here are the available times in ${department}:`
+      : `Available appointments in ${department} for ${dateLabel} (India time):`;
+    const lines = outputDoctors.map((doctor) =>
+      `• ${doctor.name}${doctor.specialty ? ` (${doctor.specialty})` : ''}: ${doctor.slots.map((slot) => slot.label).join(', ')}`);
+    return `${heading}\n${lines.join('\n')}\nLet me know which doctor and exact time slot you would like.`;
   }
 
   private parseDecision(content: string): SupervisorDecision {
@@ -419,6 +353,8 @@ export class ChatService {
       query: typeof decision.query === 'string' ? decision.query : undefined,
       response: typeof decision.response === 'string' ? decision.response : undefined,
       recommendedDepartmentId: typeof decision.recommendedDepartmentId === 'string' ? decision.recommendedDepartmentId : undefined,
+      requestedAppointmentDate: typeof decision.requestedAppointmentDate === 'string' ? decision.requestedAppointmentDate : undefined,
+      requestedAppointmentTime: typeof decision.requestedAppointmentTime === 'string' ? decision.requestedAppointmentTime : undefined,
       confirmedBooking: decision.confirmedBooking === true,
     };
   }
@@ -428,21 +364,8 @@ export class ChatService {
     return response.trim();
   }
 
-  private contentText(content: unknown) {
-    if (typeof content === 'string') return content;
-    if (!Array.isArray(content)) return '';
-    return content.map((part) => part && typeof part === 'object' && 'text' in part ? String((part as { text: unknown }).text) : '').join('');
-  }
-
   private serializeHistory(history: ConversationMessage[]) {
     return history.map((message) => ({ speaker: message.role === 'user' ? 'patient' : 'care_desk', text: message.content }));
-  }
-
-  private latestAppointmentOffer(history: ConversationMessage[]): AppointmentAvailability | undefined {
-    const latest = [...history].reverse().find((message) => message.role === 'assistant' && message.metadata?.appointments && typeof message.metadata.appointments === 'object');
-    const value = latest?.metadata?.appointments as Partial<AppointmentAvailability> | undefined;
-    if (typeof value?.date !== 'string' || !Array.isArray(value.doctors)) return undefined;
-    return value as AppointmentAvailability;
   }
 
   private latestRecommendedDepartment(history: ConversationMessage[]): Pick<DirectoryDepartment, 'id' | 'name' | 'description'> | null {
