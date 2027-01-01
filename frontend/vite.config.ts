@@ -6,8 +6,8 @@ export default defineConfig({
   server: {
     host: '0.0.0.0',
     proxy: {
-      '/api': { target: 'http://localhost:3001', changeOrigin: true },
-      '/socket.io': { target: 'http://localhost:3001', changeOrigin: true, ws: true },
+      '/api': { target: 'http://localhost:8059', changeOrigin: true },
+      '/socket.io': { target: 'http://localhost:8059', changeOrigin: true, ws: true },
     },
   },
 });

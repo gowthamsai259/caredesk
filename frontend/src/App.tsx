@@ -60,28 +60,38 @@ function App() {
   const startupOverlayRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
     const savedToken = window.localStorage.getItem(sessionTokenKey);
-    if (!savedToken) return;
+    if (!savedToken) return () => { active = false; };
     setStartupPhase('api');
-    fetch(`${apiBaseUrl}/auth/session`, { headers: { Authorization: `Bearer ${savedToken}` } })
+    fetch(`${apiBaseUrl}/auth/session`, {
+      headers: { Authorization: `Bearer ${savedToken}` },
+      signal: controller.signal,
+    })
       .then(async (response) => {
         if (!response.ok) throw new Error('session expired');
         return response.json();
       })
       .then((user: { id: string; email: string; full_name: string; role: Role }) => {
+        if (!active) return;
         setSessionToken(savedToken);
         setEmail(user.email);
         setFullName(user.full_name);
         setRole(user.role);
         setSignedIn(true);
-        setStartupPhase('socket');
         logAuthEvent('session_restored');
       })
       .catch(() => {
+        if (!active) return;
         window.localStorage.removeItem(sessionTokenKey);
         setStartupPhase('idle');
         logAuthEvent('session_restore_failed');
       });
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, []);
 
   useEffect(() => {
@@ -92,6 +102,17 @@ function App() {
     }
 
     setStartupPhase('socket');
+    const connectStartedAt = Date.now();
+    let startupTimeout: number | undefined;
+    const finishStartup = () => {
+      if (startupTimeout !== undefined) window.clearTimeout(startupTimeout);
+      setStartupPhase('idle');
+    };
+    logAuthEvent('chat_socket_connect_started', {
+      server: socketServerUrl,
+      path: '/socket.io',
+      transport: 'websocket',
+    });
     const socket = io(socketServerUrl, {
       path: '/socket.io',
       auth: { token: sessionToken },
@@ -100,16 +121,44 @@ function App() {
       reconnection: true,
     });
     chatSocketRef.current = socket;
+    startupTimeout = window.setTimeout(() => {
+      logAuthEvent('chat_socket_startup_timeout', { elapsedMs: Date.now() - connectStartedAt });
+      finishStartup();
+    }, 15000);
     socket.on('connect', () => {
-      logAuthEvent('chat_socket_connected');
-      setStartupPhase('idle');
+      logAuthEvent('chat_socket_connected', {
+        socketId: socket.id,
+        elapsedMs: Date.now() - connectStartedAt,
+        transport: socket.io.engine.transport.name,
+      });
+      finishStartup();
     });
-    socket.on('connect_error', () => {
-      logAuthEvent('chat_socket_connect_failed');
-      setStartupPhase('idle');
+    socket.on('connect_error', (error) => {
+      const socketError = error as Error & { description?: unknown; context?: unknown };
+      logAuthEvent('chat_socket_connect_failed', {
+        message: socketError.message,
+        description: socketError.description == null ? undefined : String(socketError.description),
+        context: socketError.context == null ? undefined : String(socketError.context),
+        elapsedMs: Date.now() - connectStartedAt,
+      });
+      finishStartup();
     });
+    socket.on('disconnect', (reason) => {
+      logAuthEvent('chat_socket_disconnected', { reason });
+    });
+    socket.io.on('reconnect_attempt', (attempt) => {
+      logAuthEvent('chat_socket_reconnect_attempt', { attempt });
+    });
+    socket.io.on('reconnect_error', (error) => {
+      logAuthEvent('chat_socket_reconnect_failed', { message: error.message });
+    });
+    socket.io.on('reconnect', (attempt) => {
+      logAuthEvent('chat_socket_reconnected', { attempt, socketId: socket.id });
+    });
+    if (socket.connected) finishStartup();
 
     return () => {
+      if (startupTimeout !== undefined) window.clearTimeout(startupTimeout);
       if (chatSocketRef.current === socket) chatSocketRef.current = null;
       socket.disconnect();
     };

@@ -24,6 +24,17 @@ Docker Compose runs exactly two application services, `backend` and `frontend`. 
 
 The backend can also run without Supabase configured, but signup, login, profiles, and chat persistence need the database connection and schema.
 
+## Run local servers with PM2
+
+PM2 runs the NestJS backend and Vite frontend as separate local processes. Install PM2 globally once with `npm install -g pm2`, then from the repository root run:
+
+```sh
+pm2 start ecosystem.config.cjs
+pm2 logs
+```
+
+Use `pm2 status` to check both processes. Filter output with `pm2 logs care-desk-backend` or `pm2 logs care-desk-frontend`. The PM2 backend loads the root `.env` and listens on port 8059. Do not run these processes alongside Docker Compose because the apps use the same local ports.
+
 ## Deploy to Vercel
 
 Deploy this repository as two Vercel projects connected to the same Git repository. Set the backend project's Root Directory to `backend` and the frontend project's Root Directory to `frontend`. The backend is a NestJS Function; the frontend is a Vite static deployment.

@@ -295,7 +295,7 @@ export class GoogleCalendarService {
   private oauthConfig() {
     const clientId = this.config.get<string>('GOOGLE_OAUTH_CLIENT_ID');
     const clientSecret = this.config.get<string>('GOOGLE_OAUTH_CLIENT_SECRET');
-    const redirectUri = this.config.get<string>('GOOGLE_OAUTH_REDIRECT_URI') || 'http://localhost:3001/api/admin/tools/google-calendar/callback';
+    const redirectUri = this.config.get<string>('GOOGLE_OAUTH_REDIRECT_URI') || 'http://localhost:8059/api/admin/tools/google-calendar/callback';
     if (!clientId || !clientSecret) throw new ServiceUnavailableException('Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET in the backend environment.');
     return { clientId, clientSecret, redirectUri };
   }

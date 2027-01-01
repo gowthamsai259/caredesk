@@ -4,6 +4,7 @@ import {
   ConnectedSocket,
   MessageBody,
   OnGatewayConnection,
+  OnGatewayDisconnect,
   SubscribeMessage,
   WebSocketGateway,
 } from '@nestjs/websockets';
@@ -17,13 +18,15 @@ type ChatAck = { ok: true; data: Awaited<ReturnType<ChatService['saveAndReply']>
 @WebSocketGateway({
   cors: { origin: process.env.FRONTEND_ORIGIN ?? 'http://localhost:5173', credentials: true },
 })
-export class ChatGateway implements OnGatewayConnection {
+export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   private readonly logger = new Logger(ChatGateway.name);
 
   constructor(private readonly auth: AuthService, private readonly chat: ChatService) {}
 
   async handleConnection(client: Socket) {
+    const authStartedAt = Date.now();
     const token = client.handshake.auth?.token;
+    this.logger.log(`Socket handshake reached gateway: id=${client.id}, origin=${client.handshake.headers.origin ?? 'unknown'}, transport=${client.conn.transport.name}, hasToken=${typeof token === 'string' && token.length > 0}`);
     if (typeof token !== 'string' || !token) {
       this.logger.warn('Rejected chat socket without an access token');
       client.disconnect(true);
@@ -35,13 +38,18 @@ export class ChatGateway implements OnGatewayConnection {
     // that race for an expired session.
     client.data.authenticatedUserId = this.auth.verifySession(token)
       .then((user) => {
-        this.logger.log('Authenticated chat socket');
+        this.logger.log(`Authenticated chat socket: id=${client.id}, elapsedMs=${Date.now() - authStartedAt}`);
         return user.id;
       })
-      .catch(() => {
-        this.logger.warn('Rejected chat socket with an invalid access token');
+      .catch((error: unknown) => {
+        const reason = error instanceof Error ? error.message : 'unknown verification error';
+        this.logger.warn(`Rejected chat socket: id=${client.id}, elapsedMs=${Date.now() - authStartedAt}, reason=${reason}`);
         return null;
       });
+  }
+
+  handleDisconnect(client: Socket) {
+    this.logger.log(`Chat socket disconnected: id=${client.id}`);
   }
 
   @SubscribeMessage('chat:send')
